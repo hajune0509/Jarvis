@@ -618,15 +618,31 @@
           { role: "user", content: prompt }
         ]);
 
-        const preferred = needsLiveSearch(prompt) ? "groq/compound" : "llama-3.1-8b-instant";
-        try {
-          return await callGroqModel(preferred, messages);
-        } catch (err) {
-          if (preferred !== "llama-3.1-8b-instant") {
-            return await callGroqModel("llama-3.1-8b-instant", messages);
+        const candidates = needsLiveSearch(prompt)
+          ? ["openai/gpt-oss-120b", "llama-3.3-70b-versatile", "openai/gpt-oss-20b", "llama-3.1-8b-instant"]
+          : ["openai/gpt-oss-20b", "llama-3.3-70b-versatile", "llama-3.1-8b-instant", "openai/gpt-oss-120b"];
+        let lastErr = null;
+        for (let i = 0; i < candidates.length; i += 1) {
+          try {
+            return await callGroqModel(candidates[i], messages);
+          } catch (err) {
+            lastErr = err;
           }
-          throw err;
         }
+        // Fallback: query live active models on this account
+        const listRes = await fetch("https://api.groq.com/openai/v1/models", {
+          headers: { "Authorization": "Bearer " + state.groqKey }
+        });
+        if (listRes.ok) {
+          const listData = await listRes.json();
+          const liveModel = (listData.data || []).find(function (m) {
+            return m && m.id && !/whisper|orpheus|guard|tts/i.test(m.id);
+          });
+          if (liveModel && liveModel.id) {
+            return await callGroqModel(liveModel.id, messages);
+          }
+        }
+        throw lastErr || new Error("No active model");
       }
 
       async function processSpoken(raw) {
@@ -695,7 +711,9 @@
               startListeningLoop();
             });
           } catch (err) {
-            speak("Connection interrupted, sir.", "en-GB", startListeningLoop);
+            const detail = err && err.message ? " (" + err.message + ")" : "";
+            showLine("API error" + detail, 5000);
+            playStudioClip("standby", "API error" + detail, startListeningLoop);
           }
           return;
         }
