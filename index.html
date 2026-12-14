@@ -287,11 +287,13 @@
         }
         showLine(displayLine, 0);
         try {
-          if (state.audioPlayer) {
-            state.audioPlayer.pause();
+          if (!state.audioPlayer) {
+            state.audioPlayer = new Audio();
+            state.audioPlayer.setAttribute("playsinline", "true");
           }
-          const audio = new Audio(uri);
-          state.audioPlayer = audio;
+          const audio = state.audioPlayer;
+          audio.pause();
+          audio.src = uri;
           state.mode = "SPEAKING";
           state.targetEnergy = 0.92;
           audio.onended = function () {
@@ -397,6 +399,54 @@
 
       async function speak(text, lang, onDone) {
         showLine(text, 0);
+        if (state.groqKey && !/[ㄱ-ㅎㅏ-ㅣ가-힣]/.test(text)) {
+          try {
+            if (!state.audioPlayer) {
+              state.audioPlayer = new Audio();
+              state.audioPlayer.setAttribute("playsinline", "true");
+            }
+            const clipped = String(text).slice(0, 190);
+            const gRes = await fetch("https://api.groq.com/openai/v1/audio/speech", {
+              method: "POST",
+              headers: {
+                "Authorization": "Bearer " + state.groqKey,
+                "Content-Type": "application/json"
+              },
+              body: JSON.stringify({
+                model: "canopylabs/orpheus-v1-english",
+                input: clipped,
+                voice: "daniel",
+                response_format: "wav"
+              })
+            });
+            if (gRes.ok) {
+              const wavBlob = await gRes.blob();
+              const wavUrl = URL.createObjectURL(wavBlob);
+              const player = state.audioPlayer;
+              player.pause();
+              player.src = wavUrl;
+              state.mode = "SPEAKING";
+              state.targetEnergy = 0.92;
+              player.onended = function () {
+                URL.revokeObjectURL(wavUrl);
+                if (state.mode !== "SLEEP") {
+                  state.mode = "LISTENING";
+                  state.targetEnergy = 0.52;
+                  showLine(text, 3800);
+                }
+                if (onDone) onDone();
+              };
+              player.onerror = function () {
+                URL.revokeObjectURL(wavUrl);
+                speakLocal(text, lang, onDone);
+              };
+              await player.play();
+              return;
+            }
+          } catch (err) {
+            // Fall through cleanly to ElevenLabs or local voice
+          }
+        }
         if (state.elevenKey) {
           try {
             if (state.audioPlayer) {
@@ -560,7 +610,7 @@
           {
             role: "system",
             content:
-              "You are J.A.R.V.I.S., calm, sharp, and concise. Reply in 1 to 2 short spoken sentences matching the user's language (Korean or English). " +
+              "You are J.A.R.V.I.S., calm, dry, unsmiling, and sharp. Understand Korean or English input, and always reply in 1 to 2 concise spoken English sentences under 170 characters total, addressing the user as sir. " +
               "If the user asks for an iPad device action (open app, save note, draft message, set brightness/volume, organize files), append one tag at the very end: " +
               "[[ACTION:type:value]] where type is open_app, save_note, draft_message, set_brightness, set_volume, or file_task."
           }
