@@ -397,61 +397,105 @@
         }
       }
 
+      function getUnlockedAudioCtx() {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (!AC) return null;
+        if (!state.sharedAC) {
+          state.sharedAC = new AC();
+        }
+        if (state.sharedAC.state === "suspended") {
+          try { state.sharedAC.resume(); } catch (err) {}
+        }
+        return state.sharedAC;
+      }
+
+      async function playArrayBufferOnUnlockedAC(arrayBuf, displayLine, onDone) {
+        const ac = getUnlockedAudioCtx();
+        if (!ac) return false;
+        try {
+          if (ac.state === "suspended") {
+            await ac.resume();
+          }
+          const audioBuffer = await ac.decodeAudioData(arrayBuf.slice(0));
+          if (state.activeSource) {
+            try { state.activeSource.stop(); } catch (err) {}
+          }
+          const srcNode = ac.createBufferSource();
+          srcNode.buffer = audioBuffer;
+          srcNode.connect(ac.destination);
+          state.activeSource = srcNode;
+          state.mode = "SPEAKING";
+          state.targetEnergy = 0.92;
+          srcNode.onended = function () {
+            state.activeSource = null;
+            if (state.mode !== "SLEEP") {
+              state.mode = "LISTENING";
+              state.targetEnergy = 0.52;
+              showLine(displayLine, 4200);
+            }
+            if (onDone) onDone();
+          };
+          srcNode.start(0);
+          return true;
+        } catch (err) {
+          return false;
+        }
+      }
+
       async function speak(text, lang, onDone) {
+        state.lastReply = text;
         showLine(text, 0);
         if (state.groqKey && !/[ㄱ-ㅎㅏ-ㅣ가-힣]/.test(text)) {
-          try {
-            if (!state.audioPlayer) {
-              state.audioPlayer = new Audio();
-              state.audioPlayer.setAttribute("playsinline", "true");
-            }
-            const clipped = String(text).slice(0, 190);
-            const gRes = await fetch("https://api.groq.com/openai/v1/audio/speech", {
-              method: "POST",
-              headers: {
-                "Authorization": "Bearer " + state.groqKey,
-                "Content-Type": "application/json"
-              },
-              body: JSON.stringify({
-                model: "canopylabs/orpheus-v1-english",
-                input: clipped,
-                voice: "daniel",
-                response_format: "wav"
-              })
-            });
-            if (gRes.ok) {
-              const wavBlob = await gRes.blob();
-              const wavUrl = URL.createObjectURL(wavBlob);
-              const player = state.audioPlayer;
-              player.pause();
-              player.src = wavUrl;
-              state.mode = "SPEAKING";
-              state.targetEnergy = 0.92;
-              player.onended = function () {
-                URL.revokeObjectURL(wavUrl);
-                if (state.mode !== "SLEEP") {
-                  state.mode = "LISTENING";
-                  state.targetEnergy = 0.52;
-                  showLine(text, 3800);
+          const clipped = String(text).slice(0, 190);
+          const voicesToTry = ["daniel", "troy"];
+          for (let v = 0; v < voicesToTry.length; v += 1) {
+            try {
+              const gRes = await fetch("https://api.groq.com/openai/v1/audio/speech", {
+                method: "POST",
+                headers: {
+                  "Authorization": "Bearer " + state.groqKey,
+                  "Content-Type": "application/json"
+                },
+                body: JSON.stringify({
+                  model: "canopylabs/orpheus-v1-english",
+                  input: clipped,
+                  voice: voicesToTry[v],
+                  response_format: "wav"
+                })
+              });
+              if (gRes.ok) {
+                const buf = await gRes.arrayBuffer();
+                const played = await playArrayBufferOnUnlockedAC(buf, text, onDone);
+                if (played) return;
+                const wavUrl = URL.createObjectURL(new Blob([buf], { type: "audio/wav" }));
+                if (!state.audioPlayer) {
+                  state.audioPlayer = new Audio();
+                  state.audioPlayer.setAttribute("playsinline", "true");
                 }
-                if (onDone) onDone();
-              };
-              player.onerror = function () {
-                URL.revokeObjectURL(wavUrl);
-                speakLocal(text, lang, onDone);
-              };
-              await player.play();
-              return;
+                const player = state.audioPlayer;
+                player.pause();
+                player.src = wavUrl;
+                state.mode = "SPEAKING";
+                state.targetEnergy = 0.92;
+                player.onended = function () {
+                  URL.revokeObjectURL(wavUrl);
+                  if (state.mode !== "SLEEP") {
+                    state.mode = "LISTENING";
+                    state.targetEnergy = 0.52;
+                    showLine(text, 4200);
+                  }
+                  if (onDone) onDone();
+                };
+                await player.play();
+                return;
+              }
+            } catch (err) {
+              // Try next option seamlessly
             }
-          } catch (err) {
-            // Fall through cleanly to ElevenLabs or local voice
           }
         }
         if (state.elevenKey) {
           try {
-            if (state.audioPlayer) {
-              state.audioPlayer.pause();
-            }
             const voiceId = (state.elevenVoice || DEFAULT_VOICE_ID).trim();
             const res = await fetch("https://api.elevenlabs.io/v1/text-to-speech/" + encodeURIComponent(voiceId), {
               method: "POST",
@@ -466,30 +510,13 @@
                 voice_settings: { stability: 0.42, similarity_boost: 0.85, style: 0.35 }
               })
             });
-            if (!res.ok) throw new Error("TTS HTTP " + res.status);
-            const blob = await res.blob();
-            const url = URL.createObjectURL(blob);
-            const audio = new Audio(url);
-            state.audioPlayer = audio;
-            state.mode = "SPEAKING";
-            state.targetEnergy = 0.92;
-            audio.onended = function () {
-              URL.revokeObjectURL(url);
-              if (state.mode !== "SLEEP") {
-                state.mode = "LISTENING";
-                state.targetEnergy = 0.52;
-                showLine("", 1);
-              }
-              if (onDone) onDone();
-            };
-            audio.onerror = function () {
-              URL.revokeObjectURL(url);
-              speakLocal(text, lang, onDone);
-            };
-            await audio.play();
-            return;
+            if (res.ok) {
+              const buf = await res.arrayBuffer();
+              const played = await playArrayBufferOnUnlockedAC(buf, text, onDone);
+              if (played) return;
+            }
           } catch (err) {
-            // Fall back cleanly to unwarped local voice
+            // Fall back to local speech
           }
         }
         speakLocal(text, lang, onDone);
@@ -1203,6 +1230,7 @@
         if (ttsPrimed) return;
         ttsPrimed = true;
         try {
+          getUnlockedAudioCtx();
           if (typeof window.speechSynthesis !== "undefined") {
             const silent = new SpeechSynthesisUtterance(" ");
             silent.volume = 0;
