@@ -373,22 +373,23 @@
           }
           state.mode = "SPEAKING";
           state.targetEnergy = 0.88;
-          utter.onend = function () {
+          let finished = false;
+          const finish = function () {
+            if (finished) return;
+            finished = true;
             if (state.mode !== "SLEEP") {
               state.mode = "LISTENING";
               state.targetEnergy = 0.52;
-              showLine("", 1);
+              showLine(text, 4500);
             }
             if (onDone) onDone();
           };
-          utter.onerror = function () {
-            if (state.mode !== "SLEEP") {
-              state.mode = "ACTIVE";
-              state.targetEnergy = 0.25;
-            }
-            if (onDone) onDone();
-          };
+          utter.onend = finish;
+          utter.onerror = finish;
+          try { window.speechSynthesis.resume(); } catch (err) {}
           window.speechSynthesis.speak(utter);
+          // Safety guard in case iPadOS Safari drops async speechSynthesis onend callback
+          setTimeout(finish, Math.max(2200, Math.min(7000, text.length * 110)));
         } catch (err) {
           if (onDone) onDone();
         }
@@ -676,7 +677,26 @@
           return false;
         }
         try {
-          const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: false, autoGainControl: true } });
+          let preferredDeviceId;
+          try {
+            const devices = await navigator.mediaDevices.enumerateDevices();
+            const btMic = devices.find(function (d) {
+              return d.kind === "audioinput" && /airpods|bluetooth|headset|earpods|beats/i.test(d.label || "");
+            });
+            if (btMic && btMic.deviceId) {
+              preferredDeviceId = btMic.deviceId;
+            }
+          } catch (err) {}
+          const audioConstraints = {
+            channelCount: 1,
+            echoCancellation: true,
+            noiseSuppression: false,
+            autoGainControl: true
+          };
+          if (preferredDeviceId) {
+            audioConstraints.deviceId = { ideal: preferredDeviceId };
+          }
+          const stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints });
           state.vadActive = true;
           state.vadStream = stream;
           const chunks = [];
@@ -1110,6 +1130,21 @@
       // Fire synchronously at t=0 on open, and retry immediately on lifecycle/gesture unlock if browser pauses autoplay
       drawJarvisSphere();
       bootGreeting();
+      let ttsPrimed = false;
+      function primeAudioEngines() {
+        if (ttsPrimed) return;
+        ttsPrimed = true;
+        try {
+          if (typeof window.speechSynthesis !== "undefined") {
+            const silent = new SpeechSynthesisUtterance(" ");
+            silent.volume = 0;
+            window.speechSynthesis.speak(silent);
+          }
+        } catch (err) {}
+      }
+      ["pointerdown", "touchstart", "keydown"].forEach(function (evt) {
+        window.addEventListener(evt, primeAudioEngines, { passive: true });
+      });
       ["DOMContentLoaded", "load", "pageshow", "visibilitychange", "pointerdown", "touchstart", "keydown"].forEach(function (evt) {
         window.addEventListener(evt, function () {
           if (!state.bootSpoken && document.visibilityState !== "hidden") {
