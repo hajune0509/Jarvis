@@ -521,6 +521,45 @@
             // Fall back to local speech
           }
         }
+        if (/[ㄱ-ㅎㅏ-ㅣ가-힣]/.test(text)) {
+          const koUrl = "https://translate.googleapis.com/translate_tts?ie=UTF-8&client=tw-ob&tl=ko&q=" + encodeURIComponent(String(text).slice(0, 180));
+          try {
+            const koRes = await fetch(koUrl);
+            if (koRes.ok) {
+              const koBuf = await koRes.arrayBuffer();
+              const played = await playArrayBufferOnUnlockedAC(koBuf, text, onDone);
+              if (played) return;
+            }
+          } catch (err) {
+            // Fall through to direct audio element playback
+          }
+          try {
+            if (!state.audioPlayer) {
+              state.audioPlayer = new Audio();
+              state.audioPlayer.setAttribute("playsinline", "true");
+            }
+            const player = state.audioPlayer;
+            player.pause();
+            player.src = koUrl;
+            state.mode = "SPEAKING";
+            state.targetEnergy = 0.9;
+            player.onended = function () {
+              if (state.mode !== "SLEEP") {
+                state.mode = "LISTENING";
+                state.targetEnergy = 0.52;
+                showLine(text, 4200);
+              }
+              if (onDone) onDone();
+            };
+            player.onerror = function () {
+              speakLocal(text, lang, onDone);
+            };
+            await player.play();
+            return;
+          } catch (err) {
+            // Fall through to local synthesis
+          }
+        }
         speakLocal(text, lang, onDone);
       }
 
