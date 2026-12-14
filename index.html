@@ -160,7 +160,7 @@
 <body>
   <canvas id="stage" aria-label="J.A.R.V.I.S. voice core"></canvas>
   <div id="subtitle"></div>
-  <div aria-hidden="true" style="position:fixed;left:18px;bottom:18px;z-index:12;font-size:10px;letter-spacing:0.16em;color:rgba(255,210,125,0.28);pointer-events:none;">V12</div>
+  <div aria-hidden="true" style="position:fixed;left:18px;bottom:18px;z-index:12;font-size:10px;letter-spacing:0.16em;color:rgba(255,210,125,0.28);pointer-events:none;">V13</div>
   <button id="keyDot" type="button" title="Groq Free Key" aria-label="Groq Free Key">⚙</button>
 
   <div id="keySheet" role="dialog" aria-modal="true" aria-label="Groq API Key">
@@ -362,14 +362,16 @@
           return;
         }
         try {
-          window.speechSynthesis.cancel();
+          if (window.speechSynthesis.speaking || window.speechSynthesis.pending) {
+            window.speechSynthesis.cancel();
+          }
           const utter = new SpeechSynthesisUtterance(text);
           const isKorean = /[ㄱ-ㅎㅏ-ㅣ가-힣]/.test(text);
           const resolvedLang = lang || (isKorean ? "ko-KR" : "en-GB");
           utter.lang = resolvedLang;
-          // Keep formant pitch natural (1.0) with subtle human cadence variation
+          utter.volume = 1.0;
           utter.pitch = 1.0;
-          utter.rate = 0.97 + Math.random() * 0.06;
+          utter.rate = 0.98 + Math.random() * 0.04;
           const chosen = pickVoice(resolvedLang);
           if (chosen) {
             utter.voice = chosen;
@@ -389,10 +391,12 @@
           };
           utter.onend = finish;
           utter.onerror = finish;
-          try { window.speechSynthesis.resume(); } catch (err) {}
-          window.speechSynthesis.speak(utter);
-          // Safety guard in case iPadOS Safari drops async speechSynthesis onend callback
-          setTimeout(finish, Math.max(2200, Math.min(7000, text.length * 110)));
+          // Yield 50ms after cancel() so iPadOS WebKit does not drop the new utterance
+          setTimeout(function () {
+            try { window.speechSynthesis.resume(); } catch (err) {}
+            try { window.speechSynthesis.speak(utter); } catch (err) { finish(); }
+          }, 50);
+          setTimeout(finish, Math.max(2600, Math.min(8500, text.length * 130)));
         } catch (err) {
           if (onDone) onDone();
         }
@@ -523,27 +527,33 @@
           }
         }
         if (/[ㄱ-ㅎㅏ-ㅣ가-힣]/.test(text)) {
-          const koUrl = "https://translate.googleapis.com/translate_tts?ie=UTF-8&client=tw-ob&tl=ko&q=" + encodeURIComponent(String(text).slice(0, 180));
+          const clippedKo = String(text).replace(/\s+/g, " ").trim().slice(0, 160);
+          const koUrls = [
+            "https://translate.googleapis.com/translate_tts?ie=UTF-8&client=tw-ob&tl=ko&q=" + encodeURIComponent(clippedKo),
+            "https://translate.google.com/translate_tts?ie=UTF-8&total=1&idx=0&textlen=" + clippedKo.length + "&client=tw-ob&tl=ko&q=" + encodeURIComponent(clippedKo)
+          ];
           try {
             if (!state.audioPlayer) {
               state.audioPlayer = new Audio();
               state.audioPlayer.setAttribute("playsinline", "true");
             }
             const player = state.audioPlayer;
-            player.pause();
-            player.src = koUrl;
+            player.referrerPolicy = "no-referrer";
+            player.muted = false;
+            player.volume = 1.0;
             state.mode = "SPEAKING";
             state.targetEnergy = 0.9;
+            let idx = 0;
             let settled = false;
             let guardTimer = null;
-            const settleDone = function (useLocal) {
+            const finishKo = function (useLocal) {
               if (settled) return;
               settled = true;
               if (guardTimer) clearTimeout(guardTimer);
               player.onended = null;
               player.onerror = null;
               if (useLocal) {
-                speakLocal(text, lang, onDone);
+                speakLocal(text, "ko-KR", onDone);
                 return;
               }
               if (state.mode !== "SLEEP") {
@@ -553,13 +563,26 @@
               }
               if (onDone) onDone();
             };
-            player.onended = function () { settleDone(false); };
-            player.onerror = function () { settleDone(true); };
-            guardTimer = setTimeout(function () { settleDone(false); }, Math.max(4500, Math.min(11000, text.length * 160)));
-            const p = player.play();
-            if (p && typeof p.catch === "function") {
-              p.catch(function () { settleDone(true); });
-            }
+            const tryNextKo = function () {
+              if (settled) return;
+              if (idx >= koUrls.length) {
+                finishKo(true);
+                return;
+              }
+              const nextUrl = koUrls[idx];
+              idx += 1;
+              player.pause();
+              player.src = nextUrl;
+              player.load();
+              const p = player.play();
+              if (p && typeof p.catch === "function") {
+                p.catch(function () { tryNextKo(); });
+              }
+            };
+            player.onended = function () { finishKo(false); };
+            player.onerror = function () { tryNextKo(); };
+            guardTimer = setTimeout(function () { finishKo(false); }, Math.max(5000, Math.min(12000, clippedKo.length * 165)));
+            tryNextKo();
             return;
           } catch (err) {
             // Fall through to local synthesis
@@ -1299,6 +1322,21 @@
             node.buffer = buf;
             node.connect(ac.destination);
             node.start(0);
+          }
+        } catch (err) {}
+        try {
+          if (!state.audioPlayer) {
+            state.audioPlayer = new Audio();
+            state.audioPlayer.setAttribute("playsinline", "true");
+            state.audioPlayer.referrerPolicy = "no-referrer";
+          }
+        } catch (err) {}
+        try {
+          if (typeof window.speechSynthesis !== "undefined") {
+            const unlockUtter = new SpeechSynthesisUtterance(" ");
+            unlockUtter.volume = 0;
+            unlockUtter.lang = "ko-KR";
+            window.speechSynthesis.speak(unlockUtter);
           }
         } catch (err) {}
       }
