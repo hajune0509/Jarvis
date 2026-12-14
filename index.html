@@ -463,7 +463,9 @@
                   response_format: "wav"
                 })
               });
-              if (gRes.ok) {
+              if (!gRes.ok) {
+                showLine(text + " [TTS " + gRes.status + "]", 5000);
+              } else {
                 const buf = await gRes.arrayBuffer();
                 const played = await playArrayBufferOnUnlockedAC(buf, text, onDone);
                 if (played) return;
@@ -1230,11 +1232,13 @@
         if (ttsPrimed) return;
         ttsPrimed = true;
         try {
-          getUnlockedAudioCtx();
-          if (typeof window.speechSynthesis !== "undefined") {
-            const silent = new SpeechSynthesisUtterance(" ");
-            silent.volume = 0;
-            window.speechSynthesis.speak(silent);
+          const ac = getUnlockedAudioCtx();
+          if (ac) {
+            const buf = ac.createBuffer(1, 1, 22050);
+            const node = ac.createBufferSource();
+            node.buffer = buf;
+            node.connect(ac.destination);
+            node.start(0);
           }
         } catch (err) {}
       }
