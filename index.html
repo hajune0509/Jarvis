@@ -652,6 +652,142 @@
         playStudioClip("standby", "Standing by, sir.", startListeningLoop);
       }
 
+      async function transcribeWithGroqWhisper(blob) {
+        const fd = new FormData();
+        const ext = (blob.type && blob.type.includes("mp4")) ? "mp4" : "webm";
+        fd.append("file", blob, "speech." + ext);
+        fd.append("model", "whisper-large-v3-turbo");
+        fd.append("response_format", "json");
+        const res = await fetch("https://api.groq.com/openai/v1/audio/transcriptions", {
+          method: "POST",
+          headers: { "Authorization": "Bearer " + state.groqKey },
+          body: fd
+        });
+        if (!res.ok) {
+          throw new Error("Whisper HTTP " + res.status);
+        }
+        const data = await res.json();
+        return String((data && data.text) || "").trim();
+      }
+
+      async function startGroqVadCapture() {
+        if (state.vadActive || state.mode === "SLEEP" || !state.shouldListen) return false;
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || typeof MediaRecorder === "undefined") {
+          return false;
+        }
+        try {
+          const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: false, autoGainControl: true } });
+          state.vadActive = true;
+          state.vadStream = stream;
+          const chunks = [];
+          const mime = MediaRecorder.isTypeSupported("audio/mp4")
+            ? "audio/mp4"
+            : (MediaRecorder.isTypeSupported("audio/webm") ? "audio/webm" : "");
+          const recorder = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
+          state.vadRecorder = recorder;
+
+          const AC = window.AudioContext || window.webkitAudioContext;
+          const ac = AC ? new AC() : null;
+          if (ac && ac.state === "suspended") {
+            try { await ac.resume(); } catch (err) {}
+          }
+          const analyser = ac ? ac.createAnalyser() : null;
+          if (ac && analyser) {
+            analyser.fftSize = 512;
+            ac.createMediaStreamSource(stream).connect(analyser);
+          }
+          const freqData = analyser ? new Uint8Array(analyser.fftSize) : null;
+
+          let heardSpeech = false;
+          let silenceMs = 0;
+          const startedAt = Date.now();
+
+          state.mode = "LISTENING";
+          state.targetEnergy = 0.56;
+          showLine("Listening...", 0);
+
+          recorder.ondataavailable = function (e) {
+            if (e.data && e.data.size > 0) chunks.push(e.data);
+          };
+
+          recorder.onstop = async function () {
+            state.vadActive = false;
+            stream.getTracks().forEach(function (t) { t.stop(); });
+            if (ac) {
+              try { ac.close(); } catch (err) {}
+            }
+            const recordedMs = Date.now() - startedAt;
+            if (!chunks.length || (!heardSpeech && recordedMs < 1400) || state.mode === "SLEEP") {
+              if (state.shouldListen && state.mode !== "SLEEP") {
+                setTimeout(startListeningLoop, 260);
+              }
+              return;
+            }
+            state.mode = "THINKING";
+            state.targetEnergy = 0.74;
+            showLine("...", 0);
+            try {
+              const blob = new Blob(chunks, { type: recorder.mimeType || "audio/mp4" });
+              const transcript = await transcribeWithGroqWhisper(blob);
+              if (transcript) {
+                showLine(transcript, 1400);
+                await processSpoken(transcript);
+              } else {
+                startListeningLoop();
+              }
+            } catch (err) {
+              showLine("Mic retry", 1200);
+              state.mode = "ACTIVE";
+              if (state.shouldListen) setTimeout(startListeningLoop, 600);
+            }
+          };
+
+          recorder.start(250);
+
+          const poll = setInterval(function () {
+            if (!state.vadActive || recorder.state !== "recording") {
+              clearInterval(poll);
+              return;
+            }
+            const elapsed = Date.now() - startedAt;
+            if (elapsed > 12000) {
+              clearInterval(poll);
+              try { recorder.stop(); } catch (err) {}
+              return;
+            }
+            if (analyser && freqData) {
+              analyser.getByteTimeDomainData(freqData);
+              let sum = 0;
+              for (let i = 0; i < freqData.length; i += 1) {
+                const v = (freqData[i] - 128) / 128;
+                sum += v * v;
+              }
+              const rms = Math.sqrt(sum / freqData.length);
+              const pct = Math.min(100, Math.round(rms * 650));
+              state.targetEnergy = Math.min(0.98, 0.44 + rms * 10);
+              if (rms > 0.006) {
+                heardSpeech = true;
+                silenceMs = 0;
+                showLine("Listening · " + pct + "%", 0);
+              } else if (heardSpeech) {
+                silenceMs += 100;
+                if (silenceMs >= 950) {
+                  clearInterval(poll);
+                  try { recorder.stop(); } catch (err) {}
+                }
+              } else {
+                showLine("Listening · " + pct + "%", 0);
+              }
+            }
+          }, 100);
+          return true;
+        } catch (err) {
+          state.vadActive = false;
+          showLine("Allow microphone access", 2600);
+          return false;
+        }
+      }
+
       function createRecognition() {
         const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
         if (!SR) return null;
@@ -672,15 +808,19 @@
             }
           }
           if (interim && state.mode !== "SLEEP") {
-            state.targetEnergy = 0.76;
+            state.targetEnergy = 0.78;
             showLine(interim, 0);
           }
           if (finalText.trim()) {
+            try { rec.stop(); } catch (err) {}
             processSpoken(finalText.trim());
           }
         };
 
-        rec.onerror = function () {
+        rec.onerror = function (event) {
+          if (event && (event.error === "not-allowed" || event.error === "service-not-allowed")) {
+            showLine("Allow microphone access", 2600);
+          }
           if (state.mode === "LISTENING") {
             state.mode = "ACTIVE";
           }
@@ -688,7 +828,7 @@
 
         rec.onend = function () {
           if (state.shouldListen && state.mode !== "SPEAKING" && state.mode !== "THINKING" && state.mode !== "SLEEP") {
-            setTimeout(startListeningLoop, 180);
+            setTimeout(startListeningLoop, 240);
           }
         };
 
@@ -697,13 +837,33 @@
 
       function startListeningLoop() {
         if (!state.shouldListen || state.mode === "SLEEP") return;
+        if (state.groqKey) {
+          startGroqVadCapture().then(function (ok) {
+            if (!ok) {
+              if (!state.recognition) state.recognition = createRecognition();
+              if (state.recognition) {
+                try {
+                  state.mode = "LISTENING";
+                  state.targetEnergy = 0.52;
+                  showLine("Listening...", 0);
+                  state.recognition.start();
+                } catch (err) {}
+              }
+            }
+          });
+          return;
+        }
         if (!state.recognition) {
           state.recognition = createRecognition();
         }
-        if (!state.recognition) return;
+        if (!state.recognition) {
+          showLine("Add Groq key for iPad voice", 2800);
+          return;
+        }
         try {
           state.mode = "LISTENING";
-          state.targetEnergy = 0.5;
+          state.targetEnergy = 0.52;
+          showLine("Listening...", 0);
           state.recognition.start();
         } catch (err) {
           // Already active
@@ -711,6 +871,14 @@
       }
 
       function stopListening() {
+        if (state.vadRecorder && state.vadRecorder.state === "recording") {
+          try { state.vadRecorder.stop(); } catch (err) {}
+        }
+        if (state.vadStream) {
+          state.vadStream.getTracks().forEach(function (t) { t.stop(); });
+          state.vadStream = null;
+        }
+        state.vadActive = false;
         if (!state.recognition) return;
         try {
           state.recognition.stop();
@@ -874,12 +1042,16 @@
           wakeUp();
           return;
         }
+        if (state.vadActive && state.vadRecorder && state.vadRecorder.state === "recording") {
+          try { state.vadRecorder.stop(); } catch (err) {}
+          return;
+        }
+        state.shouldListen = true;
         if (!state.bootSpoken) {
           bootGreeting();
           return;
         }
-        state.bootSpoken = false;
-        bootGreeting();
+        startListeningLoop();
       });
 
       // Subtle key icon modal (kept hidden unless tapped)
