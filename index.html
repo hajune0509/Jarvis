@@ -160,18 +160,19 @@
 <body>
   <canvas id="stage" aria-label="J.A.R.V.I.S. voice core"></canvas>
   <div id="subtitle"></div>
-  <div aria-hidden="true" style="position:fixed;left:18px;bottom:18px;z-index:12;font-size:10px;letter-spacing:0.16em;color:rgba(255,210,125,0.28);pointer-events:none;">V13</div>
+  <div aria-hidden="true" style="position:fixed;left:18px;bottom:18px;z-index:12;font-size:10px;letter-spacing:0.16em;color:rgba(255,210,125,0.28);pointer-events:none;">V15</div>
   <button id="keyDot" type="button" title="Groq Free Key" aria-label="Groq Free Key">⚙</button>
 
   <div id="keySheet" role="dialog" aria-modal="true" aria-label="Groq API Key">
     <div class="sheet-card">
       <p class="sheet-title">VOICE &amp; AI (FREE TIER)</p>
-      <p class="sheet-desc">Optional free keys saved only on this device. Live search uses Groq groq/compound automatically. For iPad device actions (apps, notes, brightness, volume, messages), create one Shortcut named JarvisAction that handles Shortcut Input.</p>
+      <p class="sheet-desc">Free keys saved only on this device ($0 tier). Groq powers Korean hearing &amp; replies (openai/gpt-oss-120b live search); free Gemini key speaks Korean in the exact locked Algenib voice.</p>
       <input id="groqKeyField" class="sheet-field" type="password" placeholder="Groq API Key (gsk_...)" autocomplete="off" />
+      <input id="geminiKeyField" class="sheet-field" type="password" placeholder="Gemini Free Key (AIza... · Algenib Korean Voice)" autocomplete="off" style="margin-top:8px;" />
       <input id="elevenKeyField" class="sheet-field" type="password" placeholder="ElevenLabs Free Key (optional)" autocomplete="off" style="margin-top:8px;" />
       <input id="elevenVoiceField" class="sheet-field" type="text" placeholder="ElevenLabs Voice ID (default: JBFqnCBsd6RMkjVDRZzb)" autocomplete="off" style="margin-top:8px;" />
       <div class="sheet-actions">
-        <button id="sheetClear" class="sheet-btn ghost" type="button">Clear</button>
+        <div style="display:flex;gap:8px;"><button id="sheetClear" class="sheet-btn ghost" type="button">Clear</button><button id="sheetTest" class="sheet-btn ghost" type="button">Test</button></div>
         <div style="display:flex;gap:8px;">
           <button id="sheetClose" class="sheet-btn ghost" type="button">Close</button>
           <button id="sheetSave" class="sheet-btn" type="button">Save</button>
@@ -183,6 +184,7 @@
   <script>
     (function () {
       const STORAGE_KEY = "jarvis_voice_groq_key_v2";
+      const GEMINI_KEY_STORAGE = "jarvis_gemini_key_v1";
       const ELEVEN_KEY_STORAGE = "jarvis_eleven_key_v2";
       const ELEVEN_VOICE_STORAGE = "jarvis_eleven_voice_v2";
       const DEFAULT_VOICE_ID = "JBFqnCBsd6RMkjVDRZzb";
@@ -197,6 +199,8 @@
       const keyDot = document.getElementById("keyDot");
       const keySheet = document.getElementById("keySheet");
       const groqKeyField = document.getElementById("groqKeyField");
+      const geminiKeyField = document.getElementById("geminiKeyField");
+      const sheetTest = document.getElementById("sheetTest");
       const elevenKeyField = document.getElementById("elevenKeyField");
       const elevenVoiceField = document.getElementById("elevenVoiceField");
       const sheetSave = document.getElementById("sheetSave");
@@ -215,6 +219,7 @@
         time: 0,
         sleepFade: 0, // 0 = awake, 1 = asleep
         groqKey: "",
+        geminiKey: "",
         elevenKey: "",
         elevenVoice: DEFAULT_VOICE_ID,
         audioPlayer: null,
@@ -227,6 +232,7 @@
 
       try {
         state.groqKey = localStorage.getItem(STORAGE_KEY) || "";
+        state.geminiKey = localStorage.getItem(GEMINI_KEY_STORAGE) || "";
         state.elevenKey = localStorage.getItem(ELEVEN_KEY_STORAGE) || "";
         state.elevenVoice = localStorage.getItem(ELEVEN_VOICE_STORAGE) || DEFAULT_VOICE_ID;
       } catch (err) {
@@ -280,7 +286,16 @@
         }
       }
 
+      function setAudioSessionType(mode) {
+        try {
+          if (typeof navigator !== "undefined" && navigator.audioSession && navigator.audioSession.type !== mode) {
+            navigator.audioSession.type = mode;
+          }
+        } catch (err) {}
+      }
+
       function playStudioClip(clipKey, displayLine, onDone) {
+        setAudioSessionType("playback");
         const uri = STUDIO_CLIPS[clipKey];
         if (!uri) {
           speak(displayLine, "en-GB", onDone);
@@ -357,6 +372,7 @@
       }
 
       function speakLocal(text, lang, onDone) {
+        setAudioSessionType("playback");
         if (typeof window.speechSynthesis === "undefined") {
           if (onDone) onDone();
           return;
@@ -447,9 +463,130 @@
         }
       }
 
+      function base64ToBytes(b64) {
+        const bin = atob(b64);
+        const out = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i += 1) {
+          out[i] = bin.charCodeAt(i);
+        }
+        return out;
+      }
+
+      async function playPcmOrEncodedOnAC(bytes, mimeType, displayLine, onDone) {
+        setAudioSessionType("playback");
+        const ac = getUnlockedAudioCtx();
+        if (!ac) return false;
+        try {
+          if (ac.state === "suspended") {
+            await ac.resume();
+          }
+          let audioBuffer = null;
+          if (/l16|pcm/i.test(mimeType || "")) {
+            const rateMatch = String(mimeType).match(/rate=(\d+)/i);
+            const sampleRate = rateMatch ? parseInt(rateMatch[1], 10) : 24000;
+            const sampleCount = Math.floor(bytes.byteLength / 2);
+            if (sampleCount <= 0) return false;
+            const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+            const floats = new Float32Array(sampleCount);
+            for (let i = 0; i < sampleCount; i += 1) {
+              floats[i] = view.getInt16(i * 2, true) / 32768;
+            }
+            audioBuffer = ac.createBuffer(1, sampleCount, sampleRate);
+            audioBuffer.copyToChannel(floats, 0);
+          } else {
+            audioBuffer = await ac.decodeAudioData(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
+          }
+          if (state.activeSource) {
+            try { state.activeSource.stop(); } catch (err) {}
+          }
+          const node = ac.createBufferSource();
+          node.buffer = audioBuffer;
+          node.connect(ac.destination);
+          state.activeSource = node;
+          state.mode = "SPEAKING";
+          state.targetEnergy = 0.92;
+          let finished = false;
+          const finish = function () {
+            if (finished) return;
+            finished = true;
+            state.activeSource = null;
+            if (state.mode !== "SLEEP") {
+              state.mode = "LISTENING";
+              state.targetEnergy = 0.52;
+              showLine(displayLine, 4200);
+            }
+            if (onDone) onDone();
+          };
+          node.onended = finish;
+          node.start(0);
+          setTimeout(finish, Math.max(1800, Math.ceil(audioBuffer.duration * 1000) + 900));
+          return true;
+        } catch (err) {
+          return false;
+        }
+      }
+
+      async function speakWithGeminiAlgenib(text, onDone) {
+        if (!state.geminiKey) return false;
+        const models = ["gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts", "gemini-2.5-flash-preview-tts"];
+        const promptText = "Speak concisely in a calm, dry, understated, unsmiling tone. Say only: " + String(text).slice(0, 260);
+        for (let i = 0; i < models.length; i += 1) {
+          try {
+            const res = await fetch(
+              "https://generativelanguage.googleapis.com/v1beta/models/" + models[i] + ":generateContent",
+              {
+                method: "POST",
+                headers: {
+                  "x-goog-api-key": state.geminiKey,
+                  "Content-Type": "application/json"
+                },
+                body: JSON.stringify({
+                  contents: [{ parts: [{ text: promptText }] }],
+                  generationConfig: {
+                    responseModalities: ["AUDIO"],
+                    speechConfig: {
+                      voiceConfig: {
+                        prebuiltVoiceConfig: {
+                          voiceName: "Algenib"
+                        }
+                      }
+                    }
+                  }
+                })
+              }
+            );
+            if (!res.ok) continue;
+            const data = await res.json();
+            const parts =
+              (data &&
+                data.candidates &&
+                data.candidates[0] &&
+                data.candidates[0].content &&
+                data.candidates[0].content.parts) ||
+              [];
+            const audioPart = parts.find(function (p) {
+              return p && p.inlineData && p.inlineData.data;
+            });
+            if (!audioPart) continue;
+            const bytes = base64ToBytes(audioPart.inlineData.data);
+            const mime = audioPart.inlineData.mimeType || "audio/L16;codec=pcm;rate=24000";
+            const ok = await playPcmOrEncodedOnAC(bytes, mime, text, onDone);
+            if (ok) return true;
+          } catch (err) {
+            // Try next TTS model
+          }
+        }
+        return false;
+      }
+
       async function speak(text, lang, onDone) {
+        setAudioSessionType("playback");
         state.lastReply = text;
         showLine(text, 0);
+        if (state.geminiKey) {
+          const playedAlgenib = await speakWithGeminiAlgenib(text, onDone);
+          if (playedAlgenib) return;
+        }
         if (state.groqKey && !/[ㄱ-ㅎㅏ-ㅣ가-힣]/.test(text)) {
           const clipped = String(text).slice(0, 190);
           const voicesToTry = ["daniel", "troy"];
@@ -860,6 +997,7 @@
           if (preferredDeviceId) {
             audioConstraints.deviceId = { ideal: preferredDeviceId };
           }
+          setAudioSessionType("play-and-record");
           let stream = null;
           try {
             stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints });
@@ -883,10 +1021,16 @@
           const ac = getUnlockedAudioCtx();
           const analyser = ac ? ac.createAnalyser() : null;
           let streamSource = null;
+          let silentSink = null;
           if (ac && analyser) {
             analyser.fftSize = 512;
             streamSource = ac.createMediaStreamSource(stream);
             streamSource.connect(analyser);
+            // Zero-gain sink keeps WebKit pulling analyser frames without speaker feedback
+            silentSink = ac.createGain();
+            silentSink.gain.value = 0;
+            analyser.connect(silentSink);
+            silentSink.connect(ac.destination);
           }
           const freqData = analyser ? new Uint8Array(analyser.fftSize) : null;
 
@@ -912,6 +1056,11 @@
             if (analyser) {
               try { analyser.disconnect(); } catch (err) {}
             }
+            if (silentSink) {
+              try { silentSink.disconnect(); } catch (err) {}
+              silentSink = null;
+            }
+            setAudioSessionType("playback");
             const recordedMs = Date.now() - startedAt;
             if (!chunks.length || (!heardSpeech && recordedMs < 1400) || state.mode === "SLEEP") {
               if (state.shouldListen && state.mode !== "SLEEP") {
@@ -1258,6 +1407,7 @@
       keyDot.addEventListener("click", function (event) {
         event.stopPropagation();
         groqKeyField.value = state.groqKey;
+        geminiKeyField.value = state.geminiKey;
         elevenKeyField.value = state.elevenKey;
         elevenVoiceField.value = state.elevenVoice;
         keySheet.classList.add("open");
@@ -1265,11 +1415,15 @@
 
       sheetSave.addEventListener("click", function () {
         state.groqKey = groqKeyField.value.trim();
+        state.geminiKey = geminiKeyField.value.trim();
         state.elevenKey = elevenKeyField.value.trim();
         state.elevenVoice = elevenVoiceField.value.trim() || DEFAULT_VOICE_ID;
         try {
           if (state.groqKey) localStorage.setItem(STORAGE_KEY, state.groqKey);
           else localStorage.removeItem(STORAGE_KEY);
+          localStorage.removeItem(GEMINI_KEY_STORAGE);
+          if (state.geminiKey) localStorage.setItem(GEMINI_KEY_STORAGE, state.geminiKey);
+          else localStorage.removeItem(GEMINI_KEY_STORAGE);
           if (state.elevenKey) localStorage.setItem(ELEVEN_KEY_STORAGE, state.elevenKey);
           else localStorage.removeItem(ELEVEN_KEY_STORAGE);
           localStorage.setItem(ELEVEN_VOICE_STORAGE, state.elevenVoice);
@@ -1282,9 +1436,11 @@
 
       sheetClear.addEventListener("click", function () {
         state.groqKey = "";
+        state.geminiKey = "";
         state.elevenKey = "";
         state.elevenVoice = DEFAULT_VOICE_ID;
         groqKeyField.value = "";
+        geminiKeyField.value = "";
         elevenKeyField.value = "";
         elevenVoiceField.value = DEFAULT_VOICE_ID;
         try {
@@ -1295,6 +1451,15 @@
           // Ignore
         }
         keySheet.classList.remove("open");
+      });
+
+      sheetTest.addEventListener("click", function () {
+        state.groqKey = groqKeyField.value.trim();
+        state.geminiKey = geminiKeyField.value.trim();
+        state.elevenKey = elevenKeyField.value.trim();
+        state.elevenVoice = elevenVoiceField.value.trim() || DEFAULT_VOICE_ID;
+        keySheet.classList.remove("open");
+        speak("음성 출력 정상입니다, sir.", "ko-KR", startListeningLoop);
       });
 
       sheetClose.addEventListener("click", function () {
